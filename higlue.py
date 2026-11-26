@@ -411,9 +411,10 @@ if __name__ == '__main__':
     )
     # baselines evaluated on the same cells after training (results in <eval_dir>/baselines)
     glue_parser.add_argument(
-        '--baselines', nargs='+', choices=['scgad', 'scgad_cca', 'graph_match', 'loops'], default=[],
+        '--baselines', nargs='+', choices=['scgad', 'scgad_cca', 'glue_gad', 'maxfuse', 'graph_match', 'loops'], default=[],
         help='also run these baselines on the cells HiGLUE was trained on: '
-             'scgad = scGAD gene scores integrated with the RNA by Harmony (scgad.py); '
+             'scgad = scGAD gene scores integrated with the RNA by Harmony (scgad.py); scgad_cca = by Seurat '
+             'CCA; glue_gad = plain GLUE on the RNA and the gene-body counts; maxfuse = MaxFuse on the same; '
              'graph_match = Hi-C only clusters named through the guidance graph, without '
              'any composition matching (graph_match.py; single resolution); '
              'loops = unsupervised embedding from contacts at given loops only, with a shifted-loop '
@@ -455,6 +456,12 @@ if __name__ == '__main__':
                              help='modality weight of the gene-body counts (Hi-C uses --hic_weight)')
     glue_parser.add_argument('--gad_min_cells', type=float, default=0.01,
                              help='fraction of cells a gene needs gene-body contacts in')
+    glue_parser.add_argument(
+        '--hic_modality', action=argparse.BooleanOptionalAction, default=True,
+        help='--no-hic_modality: ablation without the contact band, i.e. RNA and the gene-body counts only (needs '
+             'the gad modality); the Hi-C cells are embedded by the gene-body encoder. The composition estimate '
+             '(--comp_weight graph) still uses the band features, so only the model changes'
+    )
     # figures during training (<exp_name>/viz), see scglue.models.plugins.EmbeddingVisualizer
     glue_parser.add_argument(
         '--viz', choices=['full', 'basic', 'none'], default='full',
@@ -506,6 +513,14 @@ if __name__ == '__main__':
     if args.gad_modality:
         # the gene-body counts are measured on the Hi-C cells themselves
         coassay = sorted(set(coassay) | {'hic', 'gad'})
+    gad_only = not args.hic_modality
+    if gad_only:
+        if not args.gad_modality or args.resolutions:
+            raise ValueError("--no-hic_modality needs the gene-body modality (single resolution, --gad_modality)")
+        coassay = [c for c in coassay if c != 'hic']  # pairing needs two modalities of the same cells
+        if len(coassay) < 2:
+            coassay = []
+        print("--no-hic_modality: RNA + gene-body counts only (no contact band in the model)")
     exp_name = args.exp_name
     save_interval = args.save_interval
     latent_dim = args.latent_dim
@@ -950,6 +965,14 @@ if __name__ == '__main__':
         if args.gad_modality:
             dataset_dict["gad"] = gad
             modality_weights["gad"] = args.gad_weight
+        train_prior = prior
+        if gad_only:
+            dataset_dict.pop("hic")
+            modality_weights.pop("hic")
+            keep = set().union(*(set(a.var_names) for a in dataset_dict.values()))
+            train_prior = prior.subgraph([v for v in prior.nodes if v in keep]).copy()
+            print(f"Guidance graph without the band features: {train_prior.number_of_nodes()} of "
+                  f"{prior.number_of_nodes()} vertices")
         init_kws = {"latent_dim": latent_dim,
                     "use_attn": use_attn,
                     "decoder": args.decoder,
@@ -976,7 +999,7 @@ if __name__ == '__main__':
                 "multires_checkpoint": args.multires_checkpoint
             })
         glue = scglue.models.fit_SCGLUE(
-            dataset_dict, prior,
+            dataset_dict, train_prior,
             skip_balance=skip_balance,
             log_wandb=use_wandb,
             init_kws=init_kws,
@@ -1010,7 +1033,8 @@ if __name__ == '__main__':
             glue.save(f"{cache_checkpoint}/glue_hic_{prior_name}_prior_{resolution}_{n_checkpoints}.dill")
         # embed and visualize
         rna.obsm["X_glue"] = glue.encode_data("rna", rna)
-        hic.obsm["X_glue"] = glue.encode_data("hic", hic)
+        # without the band (--no-hic_modality) the Hi-C cells are embedded by the gene-body encoder
+        hic.obsm["X_glue"] = glue.encode_data("gad" if gad_only else "hic", gad if gad_only else hic)
         if multires:
             # keep the per-resolution parts of the multi-resolution embedding
             for res_name, res_embedding in glue.encode_data_multires("hic", hic).items():
@@ -1031,7 +1055,7 @@ if __name__ == '__main__':
             eval_modalities["atac"] = atac
         if methyl_file is not None:
             eval_modalities["methyl"] = methyl
-        if args.gad_modality:
+        if args.gad_modality and not gad_only:
             # metrics of the gene-body encoder are prefixed with gad_
             eval_modalities["gad"] = gad
         metrics, combined = evals.evaluate(
@@ -1043,7 +1067,7 @@ if __name__ == '__main__':
         # same modality order as `combined`
         combined_modalities = list(eval_modalities.items())
 
-        if args.gene_list:
+        if args.gene_list and not gad_only:  # decoding the band needs the Hi-C modality
             configured_rna_features = pd.Index(rna.uns[scglue.config.ANNDATA_KEY]["features"])
             resolved_genes, missing_genes, ambiguous_genes = _resolve_gene_indices(configured_rna_features, args.gene_list)
             for missing_gene in missing_genes:
@@ -1095,7 +1119,7 @@ if __name__ == '__main__':
                        'filter_strata': filter_strata, 'loop_q': loop_q}
             )
 
-        for base, method in (('scgad', 'harmony'), ('scgad_cca', 'cca')):
+        for base, method in (('scgad', 'harmony'), ('scgad_cca', 'cca'), ('glue_gad', 'glue'), ('maxfuse', 'maxfuse')):
             if base not in args.baselines:
                 continue
             # same cells and metrics as above (scgad.py; scgad_cca: Seurat CCA as scGAD's runProjection);

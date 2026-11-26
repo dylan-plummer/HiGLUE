@@ -493,7 +493,9 @@ class SCGLUETrainer(GLUETrainer):
         xbch_cat = torch.cat([xbch[k] for k in net.keys])
         xdwt_cat = torch.cat([xdwt[k] for k in net.keys])
         xrds_cat = torch.cat([xrds[k] for k in net.keys])
-        xrds_weight = torch.cat([torch.ones_like(xrds[k]) if k == 'hic' else torch.zeros_like(xrds[k]) for k in net.keys])
+        # depth adversary on the Hi-C cells (their gene-body encoder when trained without the band)
+        depth_key = 'hic' if 'hic' in net.keys else 'gad'
+        xrds_weight = torch.cat([torch.ones_like(xrds[k]) if k == depth_key else torch.zeros_like(xrds[k]) for k in net.keys])
         xflag_cat = torch.cat([xflag[k] for k in net.keys])
         anneal = max(1 - (epoch - 1) / self.align_burnin, 0) \
             if self.align_burnin else 0
@@ -795,7 +797,9 @@ class PairedSCGLUETrainer(SCGLUETrainer):
         xbch_cat = torch.cat([xbch[k] for k in net.keys])
         xdwt_cat = torch.cat([xdwt[k] for k in net.keys])
         xrds_cat = torch.cat([xrds[k] for k in net.keys])
-        xrds_weight = torch.cat([torch.ones_like(xrds[k]) if k == 'hic' else torch.zeros_like(xrds[k]) for k in net.keys])
+        # depth adversary on the Hi-C cells (their gene-body encoder when trained without the band)
+        depth_key = 'hic' if 'hic' in net.keys else 'gad'
+        xrds_weight = torch.cat([torch.ones_like(xrds[k]) if k == depth_key else torch.zeros_like(xrds[k]) for k in net.keys])
         xflag_cat = torch.cat([xflag[k] for k in net.keys])
         anneal = max(1 - (epoch - 1) / self.align_burnin, 0) \
             if self.align_burnin else 0

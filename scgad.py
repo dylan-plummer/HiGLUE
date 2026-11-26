@@ -450,6 +450,134 @@ def _run_cca(rna, counts, expr, wd, seed, rscript, k_filter, k_weight, n_pcs, rn
     return out
 
 
+def _shared_genes(rna: ad.AnnData, counts: ad.AnnData, n_features: int, min_cells: float = 0.01):
+    r"""log-normalized RNA (all genes) and the most variable RNA genes that have gene-body contacts in at least
+    ``min_cells`` of the Hi-C cells (the shared features of the GLUE and MaxFuse baselines)"""
+    expr = rna.layers["counts"] if "counts" in rna.layers else rna.X
+    log = ad.AnnData(X=scipy.sparse.csr_matrix(expr, dtype=np.float32), obs=pd.DataFrame(index=rna.obs_names),
+                     var=pd.DataFrame(index=rna.var_names))
+    log.layers["counts"] = log.X.copy()
+    sc.pp.normalize_total(log, target_sum=1e4)
+    sc.pp.log1p(log)
+    x = counts.X.tocsr()
+    detected = np.asarray((x > 0).sum(axis=0)).ravel() >= max(min_cells * x.shape[0], 1)
+    common = log.var_names.intersection(counts.var_names[detected])
+    if common.size < 50:
+        raise ValueError(f"Only {common.size} genes shared between RNA and gene-body counts")
+    sub = log[:, common].copy()
+    sc.pp.highly_variable_genes(sub, n_top_genes=min(n_features, common.size), flavor="seurat")
+    return log, sub.var_names[sub.var["highly_variable"]]
+
+
+def integrate_glue(
+        rna: ad.AnnData, counts: ad.AnnData, n_features: int = 2000, seed: int = 0,
+        workdir: Optional[str] = None, latent_dim: int = 50
+) -> Dict[str, np.ndarray]:
+    r"""
+    Plain GLUE (Cao and Gao 2022) on RNA and the gene-body contact counts of the Hi-C cells, with GLUE's own
+    defaults: no contact band, no composition weights, no depth adversary, GLUE's balancing weights. Both
+    modalities are negative binomial on the same most variable genes (encoders on 100 PCs of the log-normalized
+    data, as GLUE's RNA preprocessing); the guidance graph links each gene to its gene-body feature
+    (``gad:<gene>``). Returns ``rna`` and ``hic`` embeddings.
+    """
+    import networkx as nx
+    import scglue
+    log, genes = _shared_genes(rna, counts, n_features)
+    r = log[:, genes].copy()
+    g = ad.AnnData(X=scipy.sparse.csr_matrix(counts[:, genes].X, dtype=np.float32),
+                   obs=pd.DataFrame(index=counts.obs_names), var=pd.DataFrame(index=GAD_PREFIX + genes))
+    g.layers["counts"] = g.X.copy()
+    sc.pp.normalize_total(g, target_sum=1e4)
+    sc.pp.log1p(g)
+    graph = nx.MultiDiGraph()
+    for gene in genes:
+        f = GAD_PREFIX + gene
+        for u, v, kind in ((gene, gene, "self-loop"), (f, f, "self-loop"), (gene, f, "gad"), (f, gene, "gad")):
+            graph.add_edge(u, v, weight=1.0, sign=1, type=kind)
+    for a in (r, g):
+        a.var["highly_variable"] = True
+        sc.pp.scale(a, max_value=10)
+        sc.tl.pca(a, n_comps=min(100, a.n_obs - 1, a.n_vars - 1), random_state=seed)
+        a.X = a.layers["counts"].copy()
+        scglue.models.configure_dataset(a, "NB", use_highly_variable=True, use_layer="counts", use_rep="X_pca")
+    own = workdir is None
+    if own:
+        import tempfile
+        os.makedirs(SCRATCH, exist_ok=True)
+        workdir = tempfile.mkdtemp(prefix="glue_gad_", dir=SCRATCH)
+    try:
+        model = scglue.models.fit_SCGLUE(
+            {"rna": r, "gad": g}, graph, model=scglue.models.SCGLUEModel,
+            init_kws={"latent_dim": latent_dim, "random_seed": seed},
+            compile_kws={"lam_depth": 0.0}, fit_kws={"directory": workdir})
+        emb = {"rna": model.encode_data("rna", r), "hic": model.encode_data("gad", g)}
+    finally:
+        if own:
+            import shutil
+            shutil.rmtree(workdir, ignore_errors=True)
+    print(f"[GLUE] RNA + gene-body counts of {len(genes)} genes, {r.n_obs} RNA and {g.n_obs} Hi-C cells")
+    return emb
+
+
+def integrate_maxfuse(
+        rna: ad.AnnData, counts: ad.AnnData, n_features: int = 2000, seed: int = 0, n_active: int = 10_000
+) -> Dict[str, np.ndarray]:
+    r"""
+    MaxFuse (Chen et al. 2024, weak linkage) of the Hi-C cells' gene-body contact counts with RNA, as its RNA +
+    ATAC gene-activity tutorial: shared features, the most variable RNA genes with gene-body contacts (log-normalized
+    and z-scored in each modality); active features, the 2,000 most variable RNA genes and the gene-body counts of the
+    ``n_active`` most variable genes with contacts (plus the shared genes). Fuzzy smoothing, initial and refined pivots, propagation, then MaxFuse's CCA embedding of all
+    cells (``rna``, ``hic``), on which labels are transferred like every other method.
+    """
+    import maxfuse as mf
+    log, genes = _shared_genes(rna, counts, n_features)
+    g = ad.AnnData(X=scipy.sparse.csr_matrix(counts.X, dtype=np.float32), obs=pd.DataFrame(index=counts.obs_names),
+                   var=pd.DataFrame(index=counts.var_names))
+    sc.pp.normalize_total(g, target_sum=1e4)
+    sc.pp.log1p(g)
+    g = g[:, np.asarray((g.X > 0).sum(axis=0)).ravel() >= max(0.01 * g.n_obs, 1)].copy()
+    if g.n_vars > n_active:  # the most variable gene-body features (bounds MaxFuse's SVD / CCA time)
+        sc.pp.highly_variable_genes(g, n_top_genes=n_active, flavor="seurat")
+        g = g[:, g.var["highly_variable"].to_numpy() | g.var_names.isin(genes)].copy()
+
+    def z(x):
+        x = x.toarray() if scipy.sparse.issparse(x) else np.asarray(x)
+        return np.clip((x - x.mean(0)) / np.maximum(x.std(0), 1e-8), -10, 10).astype(np.float32)
+
+    act_rna = log.copy()
+    sc.pp.highly_variable_genes(act_rna, n_top_genes=min(n_features, act_rna.n_vars), flavor="seurat")
+    shared_hic, shared_rna = z(g[:, genes].X), z(log[:, genes].X)
+    active_hic, active_rna = z(g.X), z(act_rna[:, act_rna.var["highly_variable"]].X)
+    n_hic, n_rna = shared_hic.shape[0], shared_rna.shape[0]
+    # arr1 = Hi-C (query, no metacells), arr2 = RNA; every Hi-C cell is matched within a batch of RNA cells
+    fusor = mf.model.Fusor(shared_arr1=shared_hic, shared_arr2=shared_rna, active_arr1=active_hic,
+                           active_arr2=active_rna, labels1=None, labels2=None)
+    ratio = max(1, min(int(round(n_rna / n_hic)), 5))
+    fusor.split_into_batches(max_outward_size=min(5000, n_hic), matching_ratio=ratio, metacell_size=1,
+                             verbose=False, seed=seed)
+    k1, k2 = min(15, n_hic - 1), min(15, n_rna - 1)
+
+    def svd(n, arr):  # SVD components the array (and the smaller modality) can hold
+        return int(min(n, arr.shape[1] - 1, n_hic - 1))
+
+    fusor.construct_graphs(n_neighbors1=k1, n_neighbors2=k2, svd_components1=svd(30, active_hic),
+                           svd_components2=svd(30, active_rna), resolution1=2, resolution2=2,
+                           resolution_tol=0.1, verbose=False, leiden_seed=seed)
+    fusor.find_initial_pivots(wt1=0.7, wt2=0.7, svd_components1=svd(25, shared_hic),
+                              svd_components2=svd(25, shared_rna), verbose=False)
+    cca = int(min(20, svd(40, active_hic), svd(40, active_rna)))
+    fusor.refine_pivots(wt1=0.7, wt2=0.7, svd_components1=svd(40, active_hic), svd_components2=svd(40, active_rna),
+                        cca_components=cca, n_iters=3, filter_prop=0.0, verbose=False)
+    fusor.filter_bad_matches(target="pivot", filter_prop=0.3, verbose=False)
+    fusor.propagate(svd_components1=svd(40, active_hic), svd_components2=svd(40, active_rna), wt1=0.7, wt2=0.7,
+                    verbose=False)
+    fusor.filter_bad_matches(target="propagated", filter_prop=0.3, verbose=False)
+    e1, e2 = fusor.get_embedding(active_arr1=fusor.active_arr1, active_arr2=fusor.active_arr2)
+    print(f"[MaxFuse] {n_hic} Hi-C and {n_rna} RNA cells, {len(genes)} shared genes, {g.n_vars} active gene-body "
+          f"features, {cca} CCA components")
+    return {"rna": np.asarray(e2, dtype=np.float32), "hic": np.asarray(e1, dtype=np.float32)}
+
+
 #---------------------------------- Evaluation ---------------------------------
 
 def run_baseline(
@@ -468,14 +596,20 @@ def run_baseline(
     ``out_dir`` and adds ``alone_*`` metrics: Leiden clustering of the scGAD
     embedding without RNA.
 
-    ``method``: ``harmony`` (joint PCA + Harmony, the default) or ``cca`` (Seurat CCA anchor integration as in
-    scGAD's ``runProjection``; no ``alone_*`` metrics, they are the same as the Harmony run's). ``counts``: GAD counts
+    ``method``: ``harmony`` (joint PCA + Harmony, the default), ``cca`` (Seurat CCA anchor integration as in
+    scGAD's ``runProjection``), ``glue`` (plain GLUE on RNA and the gene-body counts, :func:`integrate_glue`) or
+    ``maxfuse`` (:func:`integrate_maxfuse`); only ``harmony`` adds the ``alone_*`` metrics. ``counts``: GAD counts
     of the Hi-C cells, if already computed.
     """
     if counts is None:
         counts = gad_counts(scool, hic.obs_names, rna.var, n_jobs=n_jobs, cache_dir=cache_dir)
     if method == "cca":
         emb = integrate_cca(rna, counts, seed=seed)
+    elif method == "glue":
+        emb = integrate_glue(rna, counts, n_features=n_features, seed=seed,
+                             workdir=os.path.join(out_dir, "glue_train"))
+    elif method == "maxfuse":
+        emb = integrate_maxfuse(rna, counts, n_features=n_features, seed=seed)
     else:
         emb = integrate(rna, counts, n_features=n_features, n_pcs=n_pcs, seed=seed)
     rep = "X_scgad"

@@ -355,18 +355,19 @@ def fit_SCGLUE(
     node_attr_df = pd.DataFrame(node_attr_df, index=sorted(graph.nodes))
     # create anndata for node attributes using g2v.vrepr as init X
     node_attr_anndata = AnnData(pretrain.net.g2v.vrepr.cpu().detach().numpy(), obs=node_attr_df)
-    embedding_viz = EmbeddingVisualizer(adatas['rna'], pretrain.modalities['rna'],
+    # training figures need the Hi-C modality (none without it, e.g. --no-hic_modality or plain GLUE)
+    embedding_viz = None if 'hic' not in adatas else EmbeddingVisualizer(adatas['rna'], pretrain.modalities['rna'],
                                         adatas['hic'], pretrain.modalities['hic'], 
                                         graph, sorted(graph.nodes),
                                         node_attr_anndata,
                                         atac=adatas.get('atac', None), atac_data_config=pretrain.modalities.get('atac', None),
                                         methyl=adatas.get('methyl', None), methyl_data_config=pretrain.modalities.get('methyl', None),
-                                        latent_dim=init_kws['latent_dim'],
+                                        latent_dim=init_kws.get('latent_dim', 50),
                                         prefix='pretrain',
                                         out_dir=os.path.join(viz_root, 'pretrain'),
                                         save_interval=fit_kws.get('save_interval', 10),
                                         **viz_kws)
-    pretrain.fit(adatas, graph, **pretrain_fit_kws, plugins=[embedding_viz])
+    pretrain.fit(adatas, graph, **pretrain_fit_kws, plugins=[embedding_viz] if embedding_viz else [])
     if "directory" in pretrain_fit_kws:
         pretrain.save(os.path.join(pretrain_fit_kws["directory"], "pretrain.dill"))
 
@@ -405,18 +406,18 @@ def fit_SCGLUE(
     fit_SCGLUE.logger.debug("Increasing random seed by 1 to prevent idential data order...")
     finetune.random_seed += 1
     node_attr_anndata = AnnData(pretrain.net.g2v.vrepr.cpu().detach().numpy(), obs=node_attr_df)
-    embedding_viz = EmbeddingVisualizer(adatas['rna'], pretrain.modalities['rna'],
+    embedding_viz = None if 'hic' not in adatas else EmbeddingVisualizer(adatas['rna'], pretrain.modalities['rna'],
                                         adatas['hic'], pretrain.modalities['hic'],
                                         graph, sorted(graph.nodes), 
                                         node_attr_anndata,
                                         atac=adatas.get('atac', None), atac_data_config=pretrain.modalities.get('atac', None),
                                         methyl=adatas.get('methyl', None), methyl_data_config=pretrain.modalities.get('methyl', None),
-                                        latent_dim=init_kws['latent_dim'],
+                                        latent_dim=init_kws.get('latent_dim', 50),
                                         prefix='finetune',
                                         out_dir=os.path.join(viz_root, 'finetune'),
                                         save_interval=fit_kws.get('save_interval', 10),
                                         **viz_kws)
-    finetune.fit(adatas, graph, **finetune_fit_kws, plugins=[embedding_viz])
+    finetune.fit(adatas, graph, **finetune_fit_kws, plugins=[embedding_viz] if embedding_viz else [])
     if "directory" in finetune_fit_kws:
         finetune.save(os.path.join(finetune_fit_kws["directory"], "fine-tune.dill"))
 
