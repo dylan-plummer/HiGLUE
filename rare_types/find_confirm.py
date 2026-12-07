@@ -15,7 +15,7 @@ CONFIRM  pooled contacts at contacts specific to T. With no orthogonal assay (th
          Reference: the unflagged cells weighted to the candidates' mix of HiGLUE calls (as the islet non-candidates).
 CHECK    the candidates' true purity (known here) against the purity implied by a calibration: pools of the
          candidates' size with a fraction f of true T cells, the rest non-T unflagged cells with the candidates' call
-         mix. Implied purity = the candidates' score read off the calibration curve (mean score at each f, made
+         mix (CAL_BG=near: only those with 1-2 RNA neighbours of T in some seed). Implied purity = the candidates' score read off the calibration curve (mean score at each f, made
          monotone, linear between grid points), so it lies in [0, 1]; its interval reads the bootstrap 2.5 / 97.5%
          scores the same way. Also: null of random unflagged pools, power at the candidates' size, and the single-cell
          AUROC (T vs C) of each cell's own contact ratio.
@@ -61,6 +61,10 @@ DATASETS = {
 }
 DS = os.environ.get("RARE_DS") or (sys.argv[1] if len(sys.argv) > 1 else "gageseq_cortex")
 SCOOL, TARGETS = DATASETS[DS]
+# calibration background of non-T cells: "random" (unflagged, the candidates' call mix; default) or "near" (the same,
+# restricted to cells with 1-2 RNA neighbours of T in some seed, more like the misflagged cells of a pool)
+CAL_BG = os.environ.get("CAL_BG", "random")
+SFX = "" if CAL_BG == "random" else f"_{CAL_BG}"
 FRACS = [0.0, 0.25, 0.5, 0.75, 1.0]
 N_DRAW = 200
 RNG = np.random.default_rng(0)
@@ -104,7 +108,7 @@ def load_matrix(cells):
 
 def flags(cells):
     r"""per cell: number of seeds with >= FLAG_N RNA neighbours of each type; HiGLUE's call (mode of seeds)"""
-    cnt, calls = {}, []
+    cnt, calls, nmax = {}, [], {}
     for seed in SEEDS:
         sd = os.path.join(RUNS, DS, CFG, f"seed{seed}")
         a = ad.read_h5ad(os.path.join(sd, "eval", "embeddings.h5ad"))
@@ -118,9 +122,11 @@ def flags(cells):
         pos = pd.Series(np.arange(hic.n_obs), index=hic.obs_names.astype(str)).reindex(cells).to_numpy()
         for t in TARGETS:
             cnt[t] = cnt.get(t, 0) + ((lab == t).sum(1)[pos] >= FLAG_N).astype(int)
+            nmax[t] = np.maximum(nmax.get(t, 0), (lab == t).sum(1)[pos])
         calls.append(hic.obs["pred_celltype_harmonized"].astype(str).to_numpy()[pos])
         truth = hic.obs["celltype"].astype(str).to_numpy()[pos]
     call = pd.DataFrame(calls).mode(axis=0).iloc[0].to_numpy()
+    flags.maxcount = nmax  # per type: the most RNA neighbours of that type in any seed
     return cnt, call, truth
 
 
@@ -190,9 +196,12 @@ def main():
             w = np.bincount(RNG.choice(cand, n), minlength=len(cells)).astype(float)
             boot.append(score(a_, b_, w, w_q))
         pool_un = {c: np.flatnonzero(un & (call == c)) for c in mix.index}
-        pool_unT = {c: np.flatnonzero(un & ~isT & (call == c)) for c in mix.index}
+        near = un & ~isT
+        if CAL_BG == "near":  # calibration background: unflagged non-T cells with 1-2 T neighbours in some seed
+            near &= (flags.maxcount[t] >= 1)
+        pool_unT = {c: np.flatnonzero(near & (call == c)) for c in mix.index}
 
-        fallback = {id(pool_un): np.flatnonzero(un), id(pool_unT): np.flatnonzero(un & ~isT)}
+        fallback = {id(pool_un): np.flatnonzero(un), id(pool_unT): np.flatnonzero(near)}
 
         def draw_mix(k, pools):
             r"""k cells with the candidates' call mix; a call with fewer than 5 such cells draws from all of them"""
@@ -235,8 +244,9 @@ def main():
         print({k: (round(v, 3) if isinstance(v, float) else v) for k, v in r.items()}, flush=True)
     R = pd.DataFrame(rows)
     R.insert(0, "dataset", DS)
-    R.round(4).to_csv(os.path.join(OUT, f"find_confirm_{DS}.csv"), index=False)
-    pd.concat(cal).assign(dataset=DS).round(4).to_csv(os.path.join(OUT, f"find_confirm_{DS}_calibration.csv"),
+    R.insert(1, "cal_bg", CAL_BG)
+    R.round(4).to_csv(os.path.join(OUT, f"find_confirm_{DS}{SFX}.csv"), index=False)
+    pd.concat(cal).assign(dataset=DS).round(4).to_csv(os.path.join(OUT, f"find_confirm_{DS}{SFX}_calibration.csv"),
                                                       index=False)
     pd.set_option("display.width", 250)
     print(R.round(3).to_string(index=False))
